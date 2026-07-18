@@ -1,0 +1,15 @@
+[tool.poetry]
+name = "pcc-tee-times"
+version = "0.2.0"
+description = "Tee time reservation bot"
+authors = ["Kathy Ems <kathy-ems@users.noreply.github.com>"]
+packages = [{ include = "pcc_tee_times" }]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+playwright = "^1.47.0"
+python-dotenv = "^1.0.1"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
