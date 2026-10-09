@@ -1,15 +1,25 @@
-# Tee Time Reservation Bot
+# Reservation Reservation Bot
 
-Books tee times on the club's member portal by racing the exact second new slots
+Books slots on the club's member portal by racing the exact second new slots
 release (10pm Eastern by default) and clicking through slot selection before
-the tee time gets grabbed. Use `--get-slots-at HHMM` to override the release
-time — handy for testing, or if a course ever releases at a different time.
+the slot gets grabbed. Use `--get-slots-at HHMM` to override the release
+time — handy for testing, or if a venue ever releases at a different time.
 
 Everyone clicks "Get Slots" the same instant it opens, so the site can be
-slow to respond right then. If the first click comes back with nothing, the
-bot keeps re-clicking — but only after confirming the previous click's
-result actually rendered (never firing a click while one's still in
-flight) — for up to a minute after the release second before giving up.
+slow to respond right then. If a click gets no response at all within its
+own timeout, the bot re-clicks — but only after confirming the previous
+click's result actually rendered (never firing a click while one's still in
+flight) — for up to a minute after the release second before giving up. A
+real "No Slots Found" answer is different: that's the site definitively
+responding, not a symptom of the release-second race, so it's not retried —
+it's left on screen for 5 minutes (no keypress needed) before the browser
+closes, so you can see it for yourself.
+
+If real slots exist but a full scroll-through finds none with enough open
+spots, that's not necessarily final either — slots can free up while
+scanning (a hold expires, someone cancels). It refreshes via GET SLOTS and
+scans again from the top (waiting 2s before each re-click of GET SLOTS),
+up to 8 full scans, before giving up.
 
 ## Why login and booking are separate
 
@@ -20,7 +30,7 @@ loads that saved session:
 1. `python scripts/login.py` — opens a real, visible Chrome window,
    pre-fills your username/password from `.env`, and waits for you to solve
    the CAPTCHA. Saves the session to `storage_state.json`.
-2. `python -m pcc_tee_times.cli ...` — loads `storage_state.json` into a
+2. `python -m scheduled_checkout_runner.cli ...` — loads `storage_state.json` into a
    fresh browser context and runs the actual timed booking attempt(s).
 
 `storage_state.json` is a normal cookie session, so it eventually expires —
@@ -32,9 +42,9 @@ page in your real Chrome browser instead of running `scripts/login.py` — but
 that only works in a live chat, not from a cron job, so `scripts/login.py`
 is the reliable path for anything scheduled.
 
-There's also a `pcc-book` Claude Code skill (`.claude/skills/pcc-book/`)
-that wraps both steps — ask Claude to "book a tee time on course 4 for 2
-players" and it'll check the session and build the right CLI flags for you.
+There's also a `scheduled-checkout` Claude Code skill (`.claude/skills/scheduled-checkout/`)
+that wraps both steps — ask Claude to "book a slot on venue 4 for 2
+attendees" and it'll check the session and build the right CLI flags for you.
 
 ## Getting Started
 
@@ -54,71 +64,56 @@ Ask a fellow engineer for the `.env` (see `.env-example` for the shape).
 python scripts/login.py
 ```
 
-## Book (or test-book) a tee time
+## Book a slot
 
 ```
-python -m pcc_tee_times.cli --course 4 --players 2 --day 15 --test
+python -m scheduled_checkout_runner.cli --venue 4 --party-size 2 --day 15 --test
 ```
 
-Both modes run headed (a visible browser window), and in both, **the bot
-never auto-clicks CONFIRM** — a human always makes that final call. Once a
-slot is held in the cart, it emails you and waits (up to 10 minutes, matching
-the site's own hold window) for you to click CONFIRM yourself in that same
-browser window to actually book it, or CANCEL to let it go. `--test` vs.
-`--live` now only controls whether status emails actually send (`--test`
-just prints them to stdout, so you can dry-run the flow without pinging your
-inbox). Headed is required either way because reCAPTCHA can also show up at
-checkout (not just login), and the bot clicks the checkbox itself but needs
-a visible window for a human to solve an actual challenge if one appears.
+The bot runs headed (a visible browser window). It waits for the release
+time, clicks GET SLOTS, picks a slot, chooses the party size, and **stops as
+soon as the page reaches `/booking/golf/guestinfo` and it has added
+`--party-size` attendees**. From there a human finishes checkout by hand in
+that same window: PROCEED, reCAPTCHA, CONFIRM. The browser stays open for 10 minutes (the site's own
+hold window) and then closes.
 
-It only reports a real "BOOKED!" if the site actually shows the
-`/booking/golf/Confirmation` success page — clicking CANCEL, or letting the
-10-minute window run out, is correctly reported as not confirmed rather than
-assumed successful. On a real confirmation, the browser stays on that page
-for an extra 2 minutes so you can review/screenshot it before it closes; the
-whole browser window also stays open (waiting on Enter) after any run,
-success or failure, rather than closing the instant the outcome is known.
+`--test` and `--live` only control timing: `--test` clicks GET SLOTS right
+away, `--live` waits for the real 10pm Eastern release. Either way the bot
+stops at guest info and nothing is booked until you finish checkout.
 
-If PROCEED doesn't advance past guest info at all (e.g. the site shows a
-"tee time(s) booked overlapping with the run time" error), that's treated as
-possibly human-fixable rather than an instant failure: it emails you and
-waits up to 10 minutes for you to resolve it and click PROCEED yourself
-before giving up.
+There's no automated retry-on-failure: a human is present for the whole run,
+so one failed attempt reports why and stops rather than silently trying
+again. Re-run it yourself if you want another go. On a failure, a screenshot
+and the page HTML land in `debug/`, and the browser stays open until you
+press Enter.
 
-There's no automated retry-on-failure: since a human is present for the
-whole run anyway (CAPTCHA can come up at either end), one failed attempt
-just reports why and stops rather than silently trying again — re-run it
-yourself if you want another go.
-
-Key flags (see `pcc_tee_times/config.py` for the full list):
+Key flags (see `scheduled_checkout_runner/config.py` for the full list):
 
 | Flag | Meaning |
 |---|---|
-| `--course N` | Course number (7-9 are the signature courses, 10 is the Cradle) |
-| `--players N` | 1-4 players |
+| `--venue N` | Venue number |
+| `--party-size N` | 1-4 attendees |
 | `--day N` | Day of month to reserve |
-| `--tee-time 'HH:MM AM'` | Desired tee time, used with `--specific-time` |
-| `--first-available` / `--specific-time` | Book the first open slot (default) vs. exactly `--tee-time` |
-| `--afternoon` | Look for an afternoon round on courses 2/4 |
-| `--guests` | Book guests instead of members |
-| `--auto-date` | Pick `--day` automatically based on the course's booking window |
+| `--slot-time 'HH:MM AM'` | Desired slot, used with `--specific-time` |
+| `--first-available` / `--specific-time` | Book the first open slot (default) vs. exactly `--slot-time` |
+| `--late-session` | Look for a late-session slot (only some venues list them) |
+| `--auto-date` | Pick `--day` automatically based on the venue's booking window |
 | `--get-slots-at HHMM` | Override when "Get Slots" gets clicked, 24h e.g. `1920` for 7:20 PM (default: real 10pm Eastern release). Works in `--test` or `--live`. |
-| `--test` / `--live` | Only controls whether status emails send for real vs. print to stdout (default `--test`); CONFIRM always waits for a human either way |
+| `--test` / `--live` | Only control timing: `--test` (default) clicks GET SLOTS right away, `--live` waits for the real 10pm Eastern release |
 
 ## Running via cron
 
 Since every run is headed (see above), cron needs a logged-in GUI session to
 open a browser window into — the "wake the Mac" step below covers that. Be
-near the machine around release time in case reCAPTCHA needs solving; the
-bot emails you if that happens, but the hold on the slot only lasts a few
-minutes.
+at the machine at release time: the bot stops at guest info and you have
+10 minutes to finish checkout before the window closes.
 
 `run.sh` / `run_personal.sh` activate the venv, load `.env`, and forward
-their arguments straight to `pcc_tee_times.cli`:
+their arguments straight to `scheduled_checkout_runner.cli`:
 
 ```
-# Book the cradle for Fridays, first available, 2 players
-57 18 * * WED /Users/kathyems/Dropbox/git/pcc-tee-times/run_personal.sh --course 10 --players 2 --first-available --auto-date --live
+# Book the cradle for Fridays, first available, 2 attendees
+57 18 * * WED /Users/kathyems/Dropbox/git/scheduled-checkout-runner/run_personal.sh --venue 10 --party-size 2 --first-available --auto-date --live
 ```
 
 Logs land wherever cron sends stdout/stderr for that user (`/var/mail/<user>`
@@ -142,7 +137,7 @@ To cancel: `sudo pmset repeat cancel`
   your regular Chrome profile. You always have to explicitly re-run it.
 - **Selectors stop matching mid-run** — the site's Angular Material markup
   (`.available-slot`, `.schedule-time`, `.guest-container`, etc., in
-  `pcc_tee_times/booking.py`) may have changed; re-check it against the live
+  `scheduled_checkout_runner/booking.py`) may have changed; re-check it against the live
   page.
 - **`playwright._impl._errors.Error: Executable doesn't exist`** — run
   `playwright install chromium`.
@@ -150,34 +145,44 @@ To cancel: `sudo pmset repeat cancel`
 
 # How to run
 
-## Ask Claude: "book course 4 for 2 players on the 21st"
+## Ask Claude: "book venue 4 for 2 attendees on the 21st"
 
 OR
 
-## From the repo root (/Users/kathyems/Dropbox/git/pcc-tee-times):
+## From the repo root (/Users/kathyems/Dropbox/git/scheduled-checkout-runner):
+
+```
+cd /Users/kathyems/Dropbox/git/scheduled-checkout-runner
+```
 
 One-time setup (already done in this session, but for reference):
 source .venv/bin/activate
 poetry install
 playwright install chromium
 
-1. Log in (do this once, and again whenever the session expires):
+1. Open Terminal on your computer and run these commands.
+ Log in (do this once, and again whenever the session expires):
+```
 source .venv/bin/activate && python scripts/login.py
+```
 
 A real Chrome window opens, pre-fills your username/password, and waits for you to solve the CAPTCHA. Once you're past login it saves storage_state.json and closes.
 
-2. Run a test booking (headed, safe — stops before the final confirm):
-source .venv/bin/activate && python -m pcc_tee_times.cli --course 4 --players 1 --day 19 --get-slots-at 2040 --test
+2. Make a booking right now without a specific booking window:
+```
+source .venv/bin/activate && python -m scheduled_checkout_runner.cli --venue 2 --party-size 1 --day 26 --next-month --test
+```
+
+3. To run it so it activates at the booking window time (10pm eastern):
+```
+source .venv/bin/activate && python -m scheduled_checkout_runner.cli --venue 4 --party-size 4 --day 26 --get-slots-at 2200 --next-month --live
+```
+
+
+Swap in whatever venue/attendees/day you want — full flag list is in the README or python -m scheduled_checkout_runner.cli --help. 
+
 
 If you don't want to type source .venv/bin/activate every time, run_personal.sh does that plus loads .env for you:
 
-./run_personal.sh --course 4 --players 2 --day 20 --test
-
-
-3. Run it for real (headless, actually books):
-source .venv/bin/activate && python -m pcc_tee_times.cli --course 4 --players 2 --day 21 --test 2>&1 | tail -80
-
-
-Swap in whatever course/players/day you want — full flag list is in the README or python -m pcc_tee_times.cli --help. 
-
+./run_personal.sh --venue 4 --party-size 2 --day 20 --test
 

@@ -3,10 +3,10 @@
 Opens a real (visible) browser window, pre-fills your username/password,
 and waits for you to solve any CAPTCHA/2FA prompt. Once you're past the
 login page it saves the session (cookies + localStorage) to
-storage_state.json, which `pcc_tee_times.cli` loads for the timed booking
+storage_state.json, which `scheduled_checkout_runner.cli` loads for the timed booking
 run — so the actual booking race never has to deal with a login form.
 
-Run this whenever storage_state.json is missing, or `pcc_tee_times.cli`
+Run this whenever storage_state.json is missing, or `scheduled_checkout_runner.cli`
 reports the saved session has expired:
 
     python scripts/login.py
@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from pcc_tee_times import browser as browser_lib
-from pcc_tee_times.config import STORAGE_STATE_PATH, load_env_config
+from scheduled_checkout_runner import browser as browser_lib
+from scheduled_checkout_runner.config import STORAGE_STATE_PATH, load_env_config
 
 LOGIN_TIMEOUT_MS = 5 * 60 * 1000  # 5 minutes to solve CAPTCHA / 2FA
 PAGE_LOAD_ATTEMPTS = 5

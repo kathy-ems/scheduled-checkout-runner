@@ -1,4 +1,4 @@
-"""Configuration and CLI argument parsing for the tee time booking bot."""
+"""Configuration and CLI argument parsing for the slot booking bot."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from dotenv import load_dotenv
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STORAGE_STATE_PATH = REPO_ROOT / "storage_state.json"
 
-# Days before a tee time's release that each course opens for booking.
-# Course 10 is the Cradle (short course), which opens much closer in.
-COURSE_BOOKING_DAYS_OUT_LIVE = {1: 8, 2: 8, 3: 8, 4: 8, 5: 8, 6: 8, 7: 11, 8: 11, 9: 11, 10: 2}
-COURSE_BOOKING_DAYS_OUT_TEST = {1: 7, 2: 7, 3: 7, 4: 7, 5: 7, 6: 7, 7: 10, 8: 10, 9: 10, 10: 1}
+# Days before a slot's release that each venue opens for booking.
+# Venues differ: some open much closer in than others.
+VENUE_RELEASE_DAYS_OUT_LIVE = {1: 8, 2: 8, 3: 8, 4: 8, 5: 8, 6: 8, 7: 11, 8: 11, 9: 11, 10: 2}
+VENUE_RELEASE_DAYS_OUT_TEST = {1: 7, 2: 7, 3: 7, 4: 7, 5: 7, 6: 7, 7: 10, 8: 10, 9: 10, 10: 1}
 
 
 @dataclass
@@ -32,17 +32,16 @@ class TimingWindow:
 class BookingConfig:
     # Site / credentials — repr=False so these never land in logs/tracebacks
     base_url: str
-    teesheet_url: str
+    listing_url: str
     username: str = field(repr=False, default="")
     password: str = field(repr=False, default="")
 
     # What to book
-    course_number: int = 4
-    num_players: int = 4
+    venue_number: int = 4
+    party_size: int = 4
     book_first_avail: bool = True
-    desired_tee_time: str = "10:00 AM"
-    afternoon_round: bool = False
-    book_guests: bool = False
+    desired_slot_time: str = "10:00 AM"
+    late_session: bool = False
 
     # When to book
     reservation_day: int = date.today().day
@@ -53,10 +52,6 @@ class BookingConfig:
     # Run mode
     test_mode: bool = True
 
-    # Notifications
-    email_address: str | None = None
-    email_password: str | None = field(repr=False, default=None)
-
     # Override for when "Get Slots" should be clicked, e.g. time(19, 20) for
     # 7:20 PM — otherwise defaults to the real 10pm Eastern release time (or
     # an always-ready window in --test mode).
@@ -66,14 +61,14 @@ class BookingConfig:
 
     def __post_init__(self) -> None:
         self.timing = resolve_timing_window(self.test_mode, self.get_slots_at)
-        if self.afternoon_round:
-            # Historical quirk of the site: courses 2 and 4's afternoon slots
+        if self.late_session:
+            # Historical quirk of the site: venues 2 and 4's afternoon slots
             # are listed under a "09:1..." prefix rather than a real PM time.
-            self.desired_tee_time = "09:1"
+            self.desired_slot_time = "09:1"
         if self.auto_select_date:
             day, is_current, is_previous = compute_reservation_date(
                 today=date.today(),
-                course_number=self.course_number,
+                venue_number=self.venue_number,
                 test_mode=self.test_mode,
             )
             self.reservation_day = day
@@ -116,8 +111,8 @@ def resolve_timing_window(test_mode: bool, override_time: time | None = None) ->
     return _timing_window_for(time(22, 0, 0), label="eastern")
 
 
-def compute_reservation_date(today: date, course_number: int, test_mode: bool) -> tuple[int, bool, bool]:
-    """Pick the reservation day based on how far out `course_number` opens.
+def compute_reservation_date(today: date, venue_number: int, test_mode: bool) -> tuple[int, bool, bool]:
+    """Pick the reservation day based on how far out `venue_number` opens.
 
     Returns (day_of_month, is_current_month, is_previous_month). The
     "previous month" flag exists because the end-date picker defaults to
@@ -125,8 +120,8 @@ def compute_reservation_date(today: date, course_number: int, test_mode: bool) -
     month that adding 5 days wraps into next month, the end-date calendar
     needs to be paged back a month to land on the reservation day.
     """
-    days_out_table = COURSE_BOOKING_DAYS_OUT_TEST if test_mode else COURSE_BOOKING_DAYS_OUT_LIVE
-    days_out = days_out_table[course_number]
+    days_out_table = VENUE_RELEASE_DAYS_OUT_TEST if test_mode else VENUE_RELEASE_DAYS_OUT_LIVE
+    days_out = days_out_table[venue_number]
     future_date = today + timedelta(days=days_out)
     default_end_date = today + timedelta(days=5)
 
@@ -139,11 +134,9 @@ def load_env_config() -> dict:
     load_dotenv()
     return {
         "base_url": os.environ.get("URL", ""),
-        "teesheet_url": os.environ.get("TEESHEET_URL", ""),
+        "listing_url": os.environ.get("LISTING_URL", ""),
         "username": os.environ.get("USERNAME", ""),
         "password": os.environ.get("PASSWORD", ""),
-        "email_address": os.environ.get("EMAIL"),
-        "email_password": os.environ.get("EMAIL_PASSWORD"),
     }
 
 
@@ -157,11 +150,11 @@ def _parse_hhmm(value: str) -> time:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Book a tee time at the club")
-    parser.add_argument("--course", type=int, default=4, help="Course number (cradle is 10)")
-    parser.add_argument("--players", type=int, default=4, choices=[1, 2, 3, 4], help="Number of players")
+    parser = argparse.ArgumentParser(description="Reserve a slot on the member portal")
+    parser.add_argument("--venue", type=int, default=4, help="Venue number")
+    parser.add_argument("--party-size", type=int, default=4, choices=[1, 2, 3, 4], help="Number of attendees")
     parser.add_argument("--day", type=int, default=date.today().day, help="Day of month to reserve")
-    parser.add_argument("--tee-time", default="10:00 AM", help="Desired tee time, e.g. '10:00 AM'")
+    parser.add_argument("--slot-time", default="10:00 AM", help="Desired slot time, e.g. '10:00 AM'")
     parser.add_argument(
         "--get-slots-at",
         type=_parse_hhmm,
@@ -172,15 +165,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--test", dest="test_mode", action="store_true", help="Test mode: stops before final confirm, nothing gets booked")
-    mode.add_argument("--live", dest="test_mode", action="store_false", help="Live mode: actually clicks CONFIRM and books for real")
+    mode.add_argument("--test", dest="test_mode", action="store_true", help="Test mode: GET SLOTS fires right away and --auto-date uses the test release table")
+    mode.add_argument("--live", dest="test_mode", action="store_false", help="Live mode: waits for the real 10pm Eastern release")
     parser.set_defaults(test_mode=True)
 
     parser.add_argument("--first-available", action="store_true", default=True, help="Book the first available slot (default)")
-    parser.add_argument("--specific-time", dest="first_available", action="store_false", help="Book --tee-time exactly instead of first available")
-    parser.add_argument("--afternoon", action="store_true", default=False, help="Look for an afternoon round on courses 2/4")
-    parser.add_argument("--guests", action="store_true", default=False, help="Book guests instead of members")
-    parser.add_argument("--auto-date", action="store_true", default=False, help="Pick --day automatically based on the course's booking window")
+    parser.add_argument("--specific-time", dest="first_available", action="store_false", help="Book --slot-time exactly instead of first available")
+    parser.add_argument("--late-session", action="store_true", default=False, help="Look for a late-session slot (only some venues list them)")
+    parser.add_argument("--auto-date", action="store_true", default=False, help="Pick --day automatically based on the venue's release window")
     parser.add_argument("--current-month", dest="is_current_month", action="store_true", default=True)
     parser.add_argument("--next-month", dest="is_current_month", action="store_false")
     parser.add_argument("--previous-month-end-date", dest="is_previous_month", action="store_true", default=False)
@@ -191,17 +183,14 @@ def config_from_args(args: argparse.Namespace) -> BookingConfig:
     env = load_env_config()
     return BookingConfig(
         base_url=env["base_url"],
-        teesheet_url=env["teesheet_url"],
+        listing_url=env["listing_url"],
         username=env["username"],
         password=env["password"],
-        email_address=env["email_address"],
-        email_password=env["email_password"],
-        course_number=args.course,
-        num_players=args.players,
+        venue_number=args.venue,
+        party_size=args.party_size,
         book_first_avail=args.first_available,
-        desired_tee_time=args.tee_time,
-        afternoon_round=args.afternoon,
-        book_guests=args.guests,
+        desired_slot_time=args.slot_time,
+        late_session=args.late_session,
         reservation_day=args.day,
         is_current_month=args.is_current_month,
         is_previous_month=args.is_previous_month,

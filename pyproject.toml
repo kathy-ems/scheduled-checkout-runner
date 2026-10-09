@@ -1,9 +1,9 @@
 [tool.poetry]
-name = "pcc-tee-times"
+name = "scheduled-checkout-runner"
 version = "0.2.0"
-description = "Tee time reservation bot"
+description = "Timed reservation bot for a member portal checkout flow"
 authors = ["Kathy Ems <kathy-ems@users.noreply.github.com>"]
-packages = [{ include = "pcc_tee_times" }]
+packages = [{ include = "scheduled_checkout_runner" }]
 
 [tool.poetry.dependencies]
 python = "^3.11"

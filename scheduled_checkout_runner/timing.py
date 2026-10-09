@@ -1,4 +1,4 @@
-"""Precise busy-wait until the tee-time release window opens."""
+"""Precise busy-wait until the slot release window opens."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import time as time_module
 from datetime import datetime, time
 from typing import Callable
 
-from pcc_tee_times.config import TimingWindow
+from scheduled_checkout_runner.config import TimingWindow
 
 
 def current_clock_time(now: datetime | None = None) -> time:

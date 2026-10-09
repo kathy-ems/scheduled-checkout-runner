@@ -10,19 +10,19 @@ from __future__ import annotations
 
 from playwright.sync_api import sync_playwright
 
-from pcc_tee_times import browser as browser_lib
-from pcc_tee_times.config import STORAGE_STATE_PATH
+from scheduled_checkout_runner import browser as browser_lib
+from scheduled_checkout_runner.config import STORAGE_STATE_PATH
 
 
 def session_exists() -> bool:
     return STORAGE_STATE_PATH.exists()
 
 
-def verify_session(teesheet_url: str, timeout_ms: int = 15_000, attempts: int = 3) -> tuple[bool, str | None]:
+def verify_session(listing_url: str, timeout_ms: int = 15_000, attempts: int = 3) -> tuple[bool, str | None]:
     """Quick headless check that the saved session still logs us in.
 
-    Loads storage_state.json into a throwaway context and visits the tee
-    sheet URL; if the site bounces us to a login page, the session has
+    Loads storage_state.json into a throwaway context and visits the listing
+    URL; if the site bounces us to a login page, the session has
     expired and scripts/login.py needs to be re-run.
 
     In practice the *first* navigation in a fresh browser reliably gets
@@ -47,7 +47,7 @@ def verify_session(teesheet_url: str, timeout_ms: int = 15_000, attempts: int = 
 
             last_reason: str | None = None
             for attempt in range(1, attempts + 1):
-                ok, reason = _check_page(page, teesheet_url, timeout_ms)
+                ok, reason = _check_page(page, listing_url, timeout_ms)
                 if ok:
                     return True, None
                 last_reason = reason
@@ -61,14 +61,14 @@ def verify_session(teesheet_url: str, timeout_ms: int = 15_000, attempts: int = 
             browser.close()
 
 
-def _check_page(page, teesheet_url: str, timeout_ms: int) -> tuple[bool, str | None]:
+def _check_page(page, listing_url: str, timeout_ms: int) -> tuple[bool, str | None]:
     try:
-        # Not waiting for "networkidle": Angular tee-sheet pages tend to
+        # Not waiting for "networkidle": Angular listing pages tend to
         # poll continuously and may never go fully idle.
-        page.goto(teesheet_url, timeout=timeout_ms, wait_until="domcontentloaded")
+        page.goto(listing_url, timeout=timeout_ms, wait_until="domcontentloaded")
         page.wait_for_timeout(1_500)  # let any client-side login redirect settle
     except Exception as e:
-        return False, f"error loading tee sheet: {e}"
+        return False, f"error loading listing: {e}"
 
     if "login" in page.url.lower():
         return False, f"redirected to login page ({page.url})"
