@@ -69,10 +69,14 @@ def _run_one_attempt(config: BookingConfig, log=print) -> BookingResult:
                 # booking.py before raising — no extra keypress-gated pause.
                 _dump_debug_state(page, log=log)
                 raise
-            except Exception:
+            except Exception as e:
                 _dump_debug_state(page, log=log)
+                log(f">>> Error: {type(e).__name__}: {e}")
                 log(">>> Error occurred — browser window left open for inspection/screenshotting.")
-                input(">>> Press Enter here once you're done looking, to close it and continue... ")
+                try:
+                    input(">>> Press Enter here once you're done looking, to close it and continue... ")
+                except EOFError:
+                    pass  # no terminal attached (e.g. cron) — don't mask the real error
                 raise
         finally:
             browser.close()

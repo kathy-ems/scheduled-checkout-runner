@@ -7,6 +7,7 @@ the site's markup changes.
 
 from __future__ import annotations
 
+import re
 import time as time_module
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,6 +36,43 @@ GET_SLOTS_ATTEMPT_TIMEOUT_MS = 15_000  # how long one click gets to render a res
 GET_SLOTS_MIN_RETRY_DELAY_MS = 500  # floor delay between clicks even when the site responds fast
 NO_SLOTS_LINGER_S = 5 * 60  # leave a real "No Slots Found" on screen before giving up
 
+# "Slot already on hold" popup: someone else is mid-checkout on the slot we
+# picked. Keep re-pressing GET SLOTS (at most once a second, each time
+# waiting for the slot payload to reload) and try the slot again.
+HOLD_POPUP_TEXT = re.compile(r"on hold", re.IGNORECASE)
+HOLD_RETRY_BUDGET_S = 11 * 60  # the site's own hold lasts 10 min, so outlast it
+HOLD_RETRY_MIN_INTERVAL_S = 1.0  # at most one GET SLOTS press per second
+HOLD_POPUP_WAIT_MS = 5_000  # how long BOOK gets to show the party menu or the popup
+
+# The "This slot is already on hold" message only flashes on screen for a
+# moment, so polling for it misses it. Watch the DOM for it instead and
+# latch a flag the moment it's added, however briefly it stays.
+HOLD_WATCHER_JS = r"""
+(() => {
+  if (window.__slotHeldWatcher) return;
+  const re = /on hold/i;
+  const skip = n => n.nodeType === 1 && (n.tagName === 'STYLE' || n.tagName === 'SCRIPT');
+  const start = () => {
+    const obs = new MutationObserver(muts => {
+      for (const m of muts) {
+        if (m.type === 'characterData') {
+          if (re.test(m.target.textContent || '')) { window.__slotHeld = true; return; }
+          continue;
+        }
+        for (const n of m.addedNodes) {
+          if (skip(n)) continue;
+          if (re.test(n.textContent || '')) { window.__slotHeld = true; return; }
+        }
+      }
+    });
+    obs.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+    window.__slotHeldWatcher = obs;
+  };
+  if (document.documentElement) start();
+  else document.addEventListener('DOMContentLoaded', start);
+})();
+"""
+
 
 class BookingError(Exception):
     """Base class for expected booking failures (as opposed to bugs)."""
@@ -50,6 +88,10 @@ class SlotUnavailableError(BookingError):
 
 class SlotOnHoldError(BookingError):
     """Selected a slot but the site didn't advance to the cart (someone else grabbed it)."""
+
+
+class SlotHeldError(BookingError):
+    """The site showed its "slot already on hold" popup — retry via GET SLOTS."""
 
 
 class SessionExpiredError(BookingError):
@@ -74,6 +116,24 @@ class SlotBooker:
         self.selected_slot_time: str | None = None
         page.set_default_timeout(DEFAULT_TIMEOUT_MS)
         page.set_default_navigation_timeout(NAVIGATION_TIMEOUT_MS)
+        # Catch the "already on hold" message whether it's a page toast or a
+        # native alert (Playwright would otherwise auto-dismiss the alert
+        # unseen). With a dialog listener attached Playwright no longer
+        # auto-dismisses, so _on_dialog must close every dialog itself.
+        self._held_seen = False
+        page.on("dialog", self._on_dialog)
+        page.add_init_script(HOLD_WATCHER_JS)
+
+    def _on_dialog(self, dialog) -> None:
+        held = bool(HOLD_POPUP_TEXT.search(dialog.message or ""))
+        self.log(f"Browser alert: {dialog.message!r}")
+        try:
+            # Same as Playwright's default for anything else: dismiss.
+            dialog.accept() if held else dialog.dismiss()
+        except Exception:
+            pass
+        if held:
+            self._held_seen = True
 
     def _hover(self, locator: Locator, retries: int = 3, attempt_timeout_ms: int = 3_000, retry_delay_ms: int = 500) -> None:
         """Hover with a few fast-failing retries rather than one long wait.
@@ -231,7 +291,15 @@ class SlotBooker:
         # retries indefinitely instead of raising a clean error.
         label = f"{party_size} Player" if party_size == 1 else f"{party_size} Players"
         guest_pane = self.page.locator(".guest-container")
-        self._click(guest_pane.get_by_role("menuitem", name=label, exact=True))
+        menu_item = guest_pane.get_by_role("menuitem", name=label, exact=True)
+        # BOOK either opens the party-size menu or, if someone else is
+        # mid-checkout on this slot, the "already on hold" popup.
+        try:
+            menu_item.or_(self._hold_popup()).first.wait_for(state="visible", timeout=HOLD_POPUP_WAIT_MS)
+        except PlaywrightTimeoutError:
+            pass  # fall through to the click's own retries/error
+        self._raise_if_held()
+        self._click(menu_item)
 
     def _scroll_once(self) -> bool:
         """Scroll the listing down one page. Returns False if already at the bottom."""
@@ -281,7 +349,10 @@ class SlotBooker:
     def _select_first_available(self) -> None:
         for attempt in range(1, MAX_SCROLL_ATTEMPTS + 1):
             for slot in self._available_slots().all():
-                slot_time = slot.locator(".schedule-time").inner_text().strip()
+                try:
+                    slot_time = slot.locator(".schedule-time").inner_text(timeout=1_000).strip()
+                except PlaywrightTimeoutError:
+                    continue  # listing re-rendered under us; this element is gone
                 chips = slot.locator(".player-chip-detail").count()
                 open_spots = 4 - chips
                 self.log(f"  slot {slot_time}: {chips} booked -> {open_spots} open (need {self.config.party_size})")
@@ -302,7 +373,10 @@ class SlotBooker:
         cfg = self.config
         for attempt in range(1, MAX_SCROLL_ATTEMPTS + 1):
             for slot in self._available_slots().all():
-                slot_time = slot.locator(".schedule-time").inner_text().strip()
+                try:
+                    slot_time = slot.locator(".schedule-time").inner_text(timeout=1_000).strip()
+                except PlaywrightTimeoutError:
+                    continue  # listing re-rendered under us; this element is gone
                 matches = (slot_time in cfg.desired_slot_time) if cfg.late_session else (slot_time == cfg.desired_slot_time)
                 if not matches:
                     continue
@@ -321,6 +395,115 @@ class SlotBooker:
         raise SlotUnavailableError(
             f"Slot {cfg.desired_slot_time} not available on venue {cfg.venue_number} for day {cfg.reservation_day}"
         )
+
+    # -- "slot already on hold" handling ------------------------------------
+
+    def _hold_popup(self) -> Locator:
+        return self.page.get_by_text(HOLD_POPUP_TEXT)
+
+    def _raise_if_held(self) -> None:
+        seen = self._held_seen
+        try:
+            seen = self.page.evaluate("() => { const v = window.__slotHeld === true; window.__slotHeld = false; return v; }") or seen
+        except Exception:
+            pass  # mid-navigation; the alert flag / visible check still apply
+        if not seen:
+            try:
+                seen = self._hold_popup().first.is_visible()
+            except Exception:
+                pass
+        if seen:
+            self._held_seen = False
+            raise SlotHeldError("Slot already on hold")
+
+    def _dismiss_hold_popup(self) -> None:
+        overlay = self.page.locator(
+            "mat-dialog-container, .mat-mdc-dialog-container, "
+            "snack-bar-container, .mat-mdc-snack-bar-container"
+        )
+        buttons = overlay.get_by_role("button")
+        try:
+            if buttons.count() > 0:
+                buttons.first.click(timeout=2_000)
+        except Exception as e:
+            self.log(f"Couldn't click the hold popup's button ({e}) — pressing Escape instead")
+        # Escape also closes a party-size menu left open behind the popup.
+        self.page.keyboard.press("Escape")
+        try:
+            self._hold_popup().first.wait_for(state="hidden", timeout=2_000)
+        except PlaywrightTimeoutError:
+            pass  # GET SLOTS is still worth trying
+
+    def _reload_slots_after_hold(self) -> None:
+        """Press GET SLOTS and wait for the slot payload to come back and render."""
+        try:
+            self._scroll_container().evaluate("el => { el.scrollTop = 0; }")
+        except Exception:
+            pass
+        any_slot = self.page.locator(".available-slot")
+        no_slots_message = self.page.get_by_text("No Slots Found")
+        try:
+            with self.page.expect_response(
+                lambda r: r.request.resource_type in ("xhr", "fetch"),
+                timeout=GET_SLOTS_ATTEMPT_TIMEOUT_MS,
+            ) as response_info:
+                self._click(self.page.get_by_role("button", name="GET SLOTS"))
+            self.log(f"Slot payload reloaded ({response_info.value.url})")
+        except PlaywrightTimeoutError:
+            self.log(f"No slot payload within {GET_SLOTS_ATTEMPT_TIMEOUT_MS}ms after GET SLOTS")
+        try:
+            any_slot.first.or_(no_slots_message.first).wait_for(state="visible", timeout=GET_SLOTS_ATTEMPT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass  # the next scan sorts it out
+        if any_slot.count() == 0:
+            raise NoSlotsFoundError(f"No slots found on venue {self.config.venue_number}")
+
+    def _wait_for_guest_info_or_hold(self, timeout_ms: int = 6_000) -> None:
+        deadline = time_module.monotonic() + timeout_ms / 1000
+        while time_module.monotonic() < deadline:
+            if GUEST_INFO_URL_MARKER in self.page.url.lower():
+                return
+            self._raise_if_held()
+            self.page.wait_for_timeout(200)
+        # The "already on hold" message isn't reliably detectable in the DOM,
+        # but its effect is: the site never advances to guest info. Treat
+        # that the same way and let the caller retry via GET SLOTS.
+        raise SlotHeldError("Did not advance to guest info — slot is likely on hold")
+
+    def select_slot_retrying_holds(self) -> None:
+        deadline = time_module.monotonic() + HOLD_RETRY_BUDGET_S
+        attempt = 0
+        last_press = 0.0
+        while True:
+            attempt += 1
+            self._held_seen = False
+            try:
+                self.page.evaluate("() => { window.__slotHeld = false; }")
+            except Exception:
+                pass
+            try:
+                self.select_slot()
+                self._wait_for_guest_info_or_hold()
+                return
+            except (SlotHeldError, PlaywrightTimeoutError) as e:
+                if isinstance(e, PlaywrightTimeoutError):
+                    # The listing re-rendered under a click mid-retry — just go round again.
+                    self.log(f"Click missed while the listing reloaded ({type(e).__name__}) — retrying")
+                    try:
+                        self.page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                if time_module.monotonic() >= deadline:
+                    raise SlotOnHoldError(
+                        f"Slot still on hold after retrying GET SLOTS for {HOLD_RETRY_BUDGET_S}s"
+                    )
+                self.log(f"Slot on hold (attempt {attempt}) — re-pressing GET SLOTS")
+                self._dismiss_hold_popup()
+                wait_s = HOLD_RETRY_MIN_INTERVAL_S - (time_module.monotonic() - last_press)
+                if wait_s > 0:
+                    self.page.wait_for_timeout(int(wait_s * 1000))
+                last_press = time_module.monotonic()
+                self._reload_slots_after_hold()
 
     # -- guest info handoff ---------------------------------------------------
 
@@ -397,6 +580,6 @@ class SlotBooker:
         self.navigate_to_venue()
         self.set_reservation_dates()
         self.wait_and_click_get_slots()
-        self.select_slot()
+        self.select_slot_retrying_holds()
         self.wait_at_guest_info()
         return BookingResult(slot_time=self.selected_slot_time)
