@@ -170,12 +170,12 @@ A real Chrome window opens, pre-fills your username/password, and waits for you 
 
 2. Make a booking right now without a specific booking window:
 ```
-source .venv/bin/activate && python -m scheduled_checkout_runner.cli --venue 2 --party-size 1 --day 26 --next-month --test
+source .venv/bin/activate && python -m scheduled_checkout_runner.cli --party-size 1 --venue 2 --day 26 --next-month
 ```
 
 3. To run it so it activates at the booking window time (10pm eastern):
 ```
-source .venv/bin/activate && python -m scheduled_checkout_runner.cli --venue 4 --party-size 4 --day 26 --get-slots-at 2200 --next-month --live
+source .venv/bin/activate && python -m scheduled_checkout_runner.cli --party-size 4 --venue 4 --day 26 --next-month --live
 ```
 
 
